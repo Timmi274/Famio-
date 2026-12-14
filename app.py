@@ -10,7 +10,16 @@ app = Flask(__name__)
 app.config['MAX_CONTENT_LENGTH'] = 65536
 TOKEN = os.getenv('BOT_TOKEN','')
 ADULTS = ('Отец','Мать','Бабушка','Дедушка','Опекун')
-ROLES = ('Сын','Дочь','Брат','Сестра') + ADULTS
+CHILDREN = ('Сын','Дочь','Брат','Сестра')
+PARENTS = ('Отец','Мать','Опекун')
+HELPERS = ('Бабушка','Дедушка')
+ROLES = CHILDREN + ADULTS
+
+def permissions(m):
+    admin = bool(m['parent'] and m['role'] in PARENTS)
+    helper = bool(m['parent'] and m['role'] in HELPERS)
+    return {'admin':admin, 'helper':helper, 'tasks':admin or helper}
+
 
 
 def db():
@@ -71,7 +80,7 @@ def deadline(value, now):
 
 
 def parents(c, code):
-    return c.execute('SELECT id FROM members WHERE code=%s AND parent=1',(code,)).fetchall()
+    return c.execute('SELECT id FROM members WHERE code=%s AND parent=1 AND role IN (%s,%s,%s)',(code,*PARENTS)).fetchall()
 
 
 def remove_member(c, code, uid):
@@ -82,7 +91,7 @@ def remove_member(c, code, uid):
     c.execute("UPDATE families SET budget=budget+COALESCE((SELECT SUM(reward) FROM tasks WHERE code=%s AND assignee=%s AND reserved AND status IN ('new','review')),0) WHERE code=%s",(code,uid,code))
     c.execute("UPDATE shop_orders SET status='cancelled' WHERE code=%s AND member_id=%s AND status='pending'",(code,uid))
     c.execute('DELETE FROM tasks WHERE code=%s AND assignee=%s',(code,uid))
-    c.execute('DELETE FROM members WHERE code=%s AND id=%s AND parent=0',(code,uid))
+    c.execute("DELETE FROM members WHERE code=%s AND id=%s AND (parent=0 OR role IN ('Бабушка','Дедушка'))",(code,uid))
     c.execute("UPDATE leave_requests SET status='cancelled', decided_at=now() WHERE code=%s AND member_id=%s AND status='pending'",(code,uid))
 
 
@@ -93,7 +102,7 @@ def handle_action(c, uid, name, p):
         role = p.get('role')
         if m or role not in ROLES: raise ValueError('Неверная роль или вы уже в семье')
         if a == 'create':
-            if role not in ADULTS: raise ValueError('Создать семью может взрослый')
+            if role not in PARENTS: raise ValueError('Создать семью может родитель или опекун')
             code = secrets.token_hex(4).upper()
             family_name = str(p.get('name') or '').strip()[:60] or 'Семья'
             c.execute('INSERT INTO families(code,name) VALUES(%s,%s)',(code,family_name)); parent=1
@@ -104,9 +113,10 @@ def handle_action(c, uid, name, p):
         return
     if not a: return
     if not m: raise ValueError('Сначала вступите в семью')
-    code=m['code']; target=str(p.get('target',''))
-    if a in ('assign','approve','promote','remove','approve_leave','reject_leave','topup','shop_add','shop_hide','shop_accept','shop_reject','cancel_task') and not m['parent']:
+    code=m['code']; target=str(p.get('target','')); perms=permissions(m)
+    if a in ('promote','revoke_helper','remove','approve_leave','reject_leave','topup','shop_add','shop_hide','shop_accept','shop_reject','cancel_task') and not perms['admin']:
         raise ValueError('Нет прав родителя')
+    if a in ('assign','approve') and not perms['tasks']: raise ValueError('Нет прав на управление заданиями')
     if a=='topup':
         c.execute('UPDATE families SET budget=budget+500 WHERE code=%s AND budget<=1000000',(code,))
     elif a=='shop_add':
@@ -116,7 +126,7 @@ def handle_action(c, uid, name, p):
     elif a=='shop_hide':
         c.execute('UPDATE shop_items SET active=false WHERE code=%s AND id=%s',(code,int(p['id'])))
     elif a=='shop_buy':
-        if m['parent']: raise ValueError('Магазин предназначен для детей')
+        if perms['admin']: raise ValueError('Администратор управляет магазином')
         item=c.execute('SELECT * FROM shop_items WHERE code=%s AND id=%s AND active',(code,int(p['id']))).fetchone()
         if not item: raise ValueError('Награда недоступна')
         if not c.execute('UPDATE members SET coins=coins-%s WHERE id=%s AND code=%s AND coins>=%s RETURNING id',(item['price'],uid,code,item['price'])).fetchone(): raise ValueError('Недостаточно монет')
@@ -134,7 +144,10 @@ def handle_action(c, uid, name, p):
         bot.cancel_task(c,t['id'])
     elif a=='assign':
         reward=int(p.get('reward',0)); title=str(p.get('title','')).strip()
-        if not title or not 1<=reward<=1000 or not c.execute('SELECT 1 FROM members WHERE code=%s AND id=%s',(code,target)).fetchone(): raise ValueError('Проверьте задание')
+        assignee=c.execute('SELECT role FROM members WHERE code=%s AND id=%s',(code,target)).fetchone()
+        if not title or not assignee or not 0<=reward<=1000: raise ValueError('Проверьте задание')
+        if perms['helper'] and (reward!=0 or assignee['role'] not in CHILDREN): raise ValueError('Помощник может назначать детям только задания без монет')
+        if perms['admin'] and target==uid and reward: raise ValueError('Нельзя назначать себе награду')
         now=datetime.now(timezone.utc); due=deadline(p.get('due_at'),now)
         if not c.execute('UPDATE families SET budget=budget-%s WHERE code=%s AND budget>=%s RETURNING code',(reward,code,reward)).fetchone(): raise ValueError('Пополните семейный бюджет в магазине')
         t=c.execute('INSERT INTO tasks(code,title,assignee,reward,due_at,reserved) VALUES(%s,%s,%s,%s,%s,true) RETURNING *',(code,title[:150],target,reward,due)).fetchone()
@@ -146,6 +159,8 @@ def handle_action(c, uid, name, p):
         for par in parents(c,code):
             if par['id']!=uid: bot.queue(c,f'review:{t["id"]}:{par["id"]}',par['id'],f'{m["name"]} выполнил(а) задание «{t["title"]}». Проверьте его в Famio.',family_code=code)
     elif a=='approve':
+        candidate=c.execute('SELECT t.assignee,m.role FROM tasks t JOIN members m ON m.id=t.assignee AND m.code=t.code WHERE t.id=%s AND t.code=%s',(int(p['id']),code)).fetchone()
+        if not candidate or candidate['assignee']==uid or (perms['helper'] and candidate['role'] not in CHILDREN): raise ValueError('Нельзя подтверждать это задание')
         t=c.execute("UPDATE tasks SET status='approved' WHERE id=%s AND code=%s AND status='review' RETURNING *",(int(p['id']),code)).fetchone()
         if not t: raise ValueError('Задание уже проверено или недоступно')
         c.execute('UPDATE members SET coins=coins+%s WHERE id=%s AND code=%s',(t['reward'],t['assignee'],code))
@@ -156,11 +171,13 @@ def handle_action(c, uid, name, p):
         c.execute("UPDATE members SET parent=1 WHERE code=%s AND id=%s AND role IN ('Отец','Мать','Бабушка','Дедушка','Опекун')",(code,target))
         # A promoted adult must not retain a child-only pending leave request.
         c.execute("UPDATE leave_requests SET status='cancelled',decided_at=now() WHERE code=%s AND member_id=%s AND status='pending' AND EXISTS (SELECT 1 FROM members WHERE id=%s AND code=%s AND parent=1)",(code,target,target,code))
+    elif a=='revoke_helper':
+        if not c.execute("UPDATE members SET parent=0 WHERE code=%s AND id=%s AND role IN ('Бабушка','Дедушка') AND parent=1 RETURNING id",(code,target)).fetchone(): raise ValueError('Помощник не найден')
     elif a=='remove':
         if target==uid or not c.execute('SELECT 1 FROM members WHERE code=%s AND id=%s AND parent=0',(code,target)).fetchone(): raise ValueError('Участника нельзя удалить')
         remove_member(c,code,target)
     elif a=='request_leave':
-        if m['parent']: raise ValueError('Эта функция доступна участникам без прав администратора')
+        if perms['admin']: raise ValueError('Эта функция доступна участникам без прав администратора')
         existing=c.execute("SELECT id FROM leave_requests WHERE member_id=%s AND status='pending'",(uid,)).fetchone()
         if existing: return
         r=c.execute('INSERT INTO leave_requests(code,member_id) VALUES(%s,%s) RETURNING id',(code,uid)).fetchone()
@@ -169,7 +186,7 @@ def handle_action(c, uid, name, p):
     elif a=='cancel_leave':
         c.execute("UPDATE leave_requests SET status='cancelled',decided_at=now() WHERE member_id=%s AND code=%s AND status='pending'",(uid,code))
     elif a in ('approve_leave','reject_leave'):
-        r=c.execute("SELECT l.* FROM leave_requests l JOIN members m ON m.id=l.member_id AND m.code=l.code WHERE l.id=%s AND l.code=%s AND l.status='pending' AND m.parent=0",(int(p['id']),code)).fetchone()
+        r=c.execute("SELECT l.* FROM leave_requests l JOIN members m ON m.id=l.member_id AND m.code=l.code WHERE l.id=%s AND l.code=%s AND l.status='pending' AND (m.parent=0 OR m.role IN ('Бабушка','Дедушка'))",(int(p['id']),code)).fetchone()
         if not r: raise ValueError('Запрос уже обработан или недоступен')
         approved=a=='approve_leave'
         c.execute('UPDATE leave_requests SET status=%s,decided_at=now(),decided_by=%s WHERE id=%s',('approved' if approved else 'rejected',uid,r['id']))
@@ -181,18 +198,19 @@ def handle_action(c, uid, name, p):
 def snapshot(c,uid):
     m=c.execute('SELECT * FROM members WHERE id=%s',(uid,)).fetchone()
     if not m: return {'me':None}
-    code=m['code']; family=dict(c.execute('SELECT * FROM families WHERE code=%s',(code,)).fetchone())
-    if not m['parent']: family.pop('code',None); family.pop('budget',None)
-    ts=c.execute('SELECT * FROM tasks WHERE code=%s ORDER BY id DESC',(code,)) if m['parent'] else c.execute('SELECT * FROM tasks WHERE code=%s AND assignee=%s ORDER BY id DESC',(code,uid))
+    code=m['code']; perms=permissions(m); family=dict(c.execute('SELECT * FROM families WHERE code=%s',(code,)).fetchone())
+    if not perms['admin']: family.pop('code',None); family.pop('budget',None)
+    ts=c.execute('SELECT * FROM tasks WHERE code=%s ORDER BY id DESC',(code,)) if perms['tasks'] else c.execute('SELECT * FROM tasks WHERE code=%s AND assignee=%s ORDER BY id DESC',(code,uid))
     tasks=[]
     for row in ts:
         t=dict(row); t.pop('code',None); t['due_at']=t['due_at'].isoformat() if t['due_at'] else None; tasks.append(t)
-    leaves=c.execute("SELECT id,member_id FROM leave_requests WHERE code=%s AND status='pending' ORDER BY id",(code,)) if m['parent'] else c.execute("SELECT id,member_id FROM leave_requests WHERE code=%s AND member_id=%s AND status='pending'",(code,uid))
+    leaves=c.execute("SELECT id,member_id FROM leave_requests WHERE code=%s AND status='pending' ORDER BY id",(code,)) if perms['admin'] else c.execute("SELECT id,member_id FROM leave_requests WHERE code=%s AND member_id=%s AND status='pending'",(code,uid))
     # IDs and coin totals are existing family UI fields; family invitation code is admin-only.
     members=[dict(x) for x in c.execute('SELECT id,name,role,parent,coins FROM members WHERE code=%s ORDER BY name',(code,))]
-    me=dict(m); me.pop('code',None)
+    me=dict(m); me.pop('code',None); me.update(perms)
+    for member in members: member.update(permissions(member))
     items=[dict(x) for x in c.execute('SELECT id,title,price FROM shop_items WHERE code=%s AND active ORDER BY id DESC',(code,))]
-    orders=[dict(x) for x in (c.execute('SELECT id,member_id,title,price,status FROM shop_orders WHERE code=%s ORDER BY id DESC',(code,)) if m['parent'] else c.execute('SELECT id,member_id,title,price,status FROM shop_orders WHERE code=%s AND member_id=%s ORDER BY id DESC',(code,uid)))]
+    orders=[dict(x) for x in (c.execute('SELECT id,member_id,title,price,status FROM shop_orders WHERE code=%s ORDER BY id DESC',(code,)) if perms['admin'] else c.execute('SELECT id,member_id,title,price,status FROM shop_orders WHERE code=%s AND member_id=%s ORDER BY id DESC',(code,uid)))]
     return {'shop_items':items,'shop_orders':orders,'me':me,'family':family,'members':members,'tasks':tasks,'leave_requests':[dict(x) for x in leaves]}
 
 
